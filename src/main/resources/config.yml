@@ -1,7 +1,8 @@
 scan-online-players-on-enable: true
 repair-inventory-on-join: true
-# Players are scanned once on the next tick and again after this delay. The second
-# pass catches inventories restored or modified by other login listeners.
+# Players are repaired once, this many ticks after joining, so inventories restored by other
+# login listeners are covered. The work is spread over ticks (about 2 ms per tick), and items
+# already found to need nothing are skipped until /mmidfix reload.
 repair-inventory-on-join-delay-ticks: 20
 # Also scan after changing worlds. This is safe because only untagged, uniquely
 # matched legacy items are changed.

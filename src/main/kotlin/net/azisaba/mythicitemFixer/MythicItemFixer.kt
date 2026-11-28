@@ -14,7 +14,9 @@ import org.bukkit.attribute.AttributeModifier
 import org.bukkit.block.Container
 import org.bukkit.command.Command
 import org.bukkit.command.CommandSender
+import org.bukkit.enchantments.Enchantment
 import org.bukkit.entity.Player
+import org.bukkit.inventory.Inventory
 import org.bukkit.inventory.ItemStack
 import org.bukkit.inventory.meta.BlockStateMeta
 import org.bukkit.inventory.meta.BundleMeta
@@ -53,6 +55,11 @@ class MythicItemFixer : JavaPlugin() {
     private val chunkQueue = ArrayDeque<Chunk>()
     private var chunkTask: BukkitTask? = null
 
+    /** Items the inventory repair already found to need nothing (cleared on reload). */
+    private val repairSettled = SettledItems()
+    private val repairJobs = LinkedHashMap<UUID, RepairJob>()
+    private var repairTask: BukkitTask? = null
+
     override fun onEnable() {
         saveDefaultConfig()
         if (server.pluginManager.getPlugin("MythicMobs") == null) {
@@ -81,7 +88,7 @@ class MythicItemFixer : JavaPlugin() {
         converter = itemConverter
         reloadExclusions()
         // MythicMobs may finish loading its items after this plugin is enabled: look again next tick
-        Bukkit.getScheduler().runTask(this, Runnable { reloadExclusions() })
+        Bukkit.getScheduler().runTask(this, Runnable { reloadExclusions() }) // also clears the caches
         val compatListener = CompatibilityListener(this, itemConverter)
         listener = compatListener
         offlineMigrator = OfflinePlayerDataMigrator(this)
@@ -124,23 +131,17 @@ class MythicItemFixer : JavaPlugin() {
     fun scheduleRepairAfterClose(player: Player) {
         if (!config.getBoolean("repair-inventory-on-close", true)) return
         Bukkit.getScheduler().runTask(this, Runnable {
-            if (player.isOnline) repairInventory(player, false, true)
+            if (player.isOnline) queueAutomaticRepair(player)
         })
     }
 
     internal fun schedulePlayerInventoryRepair(player: Player, joining: Boolean) {
         if (joining && !config.getBoolean("repair-inventory-on-join", true)) return
         if (!joining && !config.getBoolean("repair-inventory-on-world-change", true)) return
-        schedulePlayerInventoryRepair(player, 1L)
-        val delay = maxOf(0L, config.getLong("repair-inventory-on-join-delay-ticks", 20L))
-        if (delay > 1L) schedulePlayerInventoryRepair(player, delay)
-    }
-
-    private fun schedulePlayerInventoryRepair(player: Player, delay: Long) {
+        // One pass, after other login listeners (inventory sync etc.) have put the inventory in place.
+        val delay = maxOf(1L, config.getLong("repair-inventory-on-join-delay-ticks", 20L))
         Bukkit.getScheduler().runTaskLater(this, Runnable {
-            if (!player.isOnline) return@Runnable
-            scanPlayer(player)
-            repairInventory(player, false, true)
+            if (player.isOnline) queueAutomaticRepair(player)
         }, delay)
     }
 
@@ -177,10 +178,13 @@ class MythicItemFixer : JavaPlugin() {
      * `repair-inventory-on-join`.
      */
     fun repairPlayerInventory(player: Player?) {
-        val itemConverter = converter ?: return
+        converter ?: return
         if (player == null || !player.isOnline) return
-        scanPlayer(player)
-        if (config.getBoolean("repair-inventory-on-join", true)) repairInventory(player, false, true)
+        if (legacyMatcher == null || !config.getBoolean("repair-inventory-on-join", true)) {
+            scanPlayer(player)
+        } else {
+            repairInventory(player, false, true)
+        }
     }
 
     /**
@@ -279,7 +283,6 @@ class MythicItemFixer : JavaPlugin() {
                 reloadConfig()
                 reloadExclusions()
                 reloadLegacyMatcher()
-                converter?.normalizer?.clearCache()
                 val matcher = legacyMatcher
                 send(
                     sender,
@@ -522,54 +525,7 @@ class MythicItemFixer : JavaPlugin() {
         for (pass in inventories.indices) {
             val inventory = inventories[pass]
             for (slot in 0 until inventory.size) {
-                val item = inventory.getItem(slot) ?: continue
-                if (item.type.isAir || !item.hasItemMeta()) continue
-                report.inspected++
-                val place = "§7[${slotLabel(pass == 1, slot)}] §f${itemName(item)}"
-                // A Storage Box keeps its content outside the inventory; the box item is not a Mythic item.
-                val box = storageBoxBridge?.repair(item)
-                if (box != null) {
-                    if (!preview) inventory.setItem(slot, box)
-                    report.repaired++
-                    report.line("§a ✔ $place §7… Storage Boxの中身を修復")
-                    continue
-                }
-                val contents = repairContents(item, matcher, itemConverter, 0)
-                if (contents != null) {
-                    if (!preview) inventory.setItem(slot, contents.item)
-                    report.repaired++
-                    report.line("§a ✔ $place §7… 中のアイテム ${contents.count}個を修復")
-                    continue
-                }
-                when (val outcome = repairOne(item, matcher, itemConverter)) {
-                    RepairOutcome.NotMythic, is RepairOutcome.Excluded -> Unit
-                    is RepairOutcome.Reverted -> {
-                        if (!preview) inventory.setItem(slot, outcome.item)
-                        report.repaired++
-                        report.line("§a ✔ $place §7… §aバニラアイテムに戻す §7（${outcome.id} の定義がバニラ）")
-                    }
-                    is RepairOutcome.MissingCurrent -> {
-                        report.missingCurrent++
-                        report.line("§c ✘ $place §7… MMID ${outcome.id} が今のMMにありません")
-                    }
-                    is RepairOutcome.Done -> {
-                        val result = outcome.result
-                        if (result.inferredWithoutSkin) report.skinlessGuesses++
-                        val stuck = result.canStack && !result.stacks
-                        if (stuck) report.notStacking++
-                        if (result.changed) {
-                            if (!preview) inventory.setItem(slot, result.item)
-                            report.repaired++
-                            report.line(
-                                "§a ✔ $place §7… " + fixSummary(result) +
-                                    (if (result.inferredWithoutSkin) " §e（スキン無し・名前とLoreで推定）" else "") +
-                                    (if (stuck) " §e※まだ重なりません" else ""),
-                            )
-                        } else if (stuck) {
-                            report.line("§e △ $place §7… 重なりません：" + result.stackReasons.joinToString("、"))
-                        }
-                    }
-                }
+                repairSlot(inventory, slot, pass == 1, matcher, itemConverter, preview, automatic, report)
             }
         }
         if (automatic) {
@@ -596,6 +552,143 @@ class MythicItemFixer : JavaPlugin() {
         }
         if (report.notStacking > 0) {
             player.sendMessage("§7重ならない理由の詳細は、そのアイテムを手に持って §e/mmidfix hand")
+        }
+    }
+
+    /**
+     * Repairs (or with [preview] only reports) one slot. Returns whether the item was (or would be) changed.
+     * With [useSettled], items already found to need nothing are skipped. Unchanged items are remembered.
+     */
+    private fun repairSlot(
+        inventory: Inventory,
+        slot: Int,
+        enderChest: Boolean,
+        matcher: CurrentLegacyDefinitionMatcher,
+        itemConverter: ItemConverter,
+        preview: Boolean,
+        useSettled: Boolean,
+        report: Report?,
+    ): Boolean {
+        val item = inventory.getItem(slot) ?: return false
+        if (item.type.isAir || !item.hasItemMeta()) return false
+        if (useSettled && repairSettled.contains(item)) return false
+        report?.let { it.inspected++ }
+        val place = if (report != null) "§7[${slotLabel(enderChest, slot)}] §f${itemName(item)}" else ""
+        // A Storage Box keeps its content outside the inventory; the box item is not a Mythic item.
+        val box = storageBoxBridge?.repair(item)
+        if (box != null) {
+            if (!preview) inventory.setItem(slot, box)
+            report?.let { it.repaired++ }
+            report?.line("§a ✔ $place §7… Storage Boxの中身を修復")
+            return true
+        }
+        val contents = repairContents(item, matcher, itemConverter, 0)
+        if (contents != null) {
+            if (!preview) inventory.setItem(slot, contents.item)
+            report?.let { it.repaired++ }
+            report?.line("§a ✔ $place §7… 中のアイテム ${contents.count}個を修復")
+            return true
+        }
+        when (val outcome = repairOne(item, matcher, itemConverter)) {
+            RepairOutcome.NotMythic, is RepairOutcome.Excluded -> Unit
+            is RepairOutcome.Reverted -> {
+                if (!preview) inventory.setItem(slot, outcome.item)
+                report?.let { it.repaired++ }
+                report?.line("§a ✔ $place §7… §aバニラアイテムに戻す §7（${outcome.id} の定義がバニラ）")
+                return true
+            }
+            is RepairOutcome.MissingCurrent -> {
+                report?.let { it.missingCurrent++ }
+                report?.line("§c ✘ $place §7… MMID ${outcome.id} が今のMMにありません")
+            }
+            is RepairOutcome.Done -> {
+                val result = outcome.result
+                if (result.inferredWithoutSkin) report?.let { it.skinlessGuesses++ }
+                val stuck = result.canStack && !result.stacks
+                if (stuck) report?.let { it.notStacking++ }
+                if (result.changed) {
+                    if (!preview) inventory.setItem(slot, result.item)
+                    report?.let { it.repaired++ }
+                    report?.line(
+                        "§a ✔ $place §7… " + fixSummary(result) +
+                            (if (result.inferredWithoutSkin) " §e（スキン無し・名前とLoreで推定）" else "") +
+                            (if (stuck) " §e※まだ重なりません" else ""),
+                    )
+                    return true
+                } else if (stuck) {
+                    report?.line("§e △ $place §7… 重なりません：" + result.stackReasons.joinToString("、"))
+                }
+            }
+        }
+        repairSettled.add(item)
+        return false
+    }
+
+    /** A player's inventory and ender chest being repaired automatically, a few slots per tick. */
+    private class RepairJob(val player: Player) {
+        var pass = 0
+        var slot = 0
+        var repaired = 0
+
+        fun restart() {
+            pass = 0
+            slot = 0
+        }
+    }
+
+    /**
+     * Queues the automatic repair (join, world change, closing a container). The slots are worked through
+     * within [REPAIR_BUDGET_NANOS] per tick, so players joining do not stall the server.
+     */
+    private fun queueAutomaticRepair(player: Player) {
+        if (legacyMatcher == null) {
+            scanPlayer(player)
+            return
+        }
+        repairJobs.getOrPut(player.uniqueId) { RepairJob(player) }.restart()
+        if (repairTask == null) {
+            repairTask = Bukkit.getScheduler().runTaskTimer(this, Runnable { drainRepairJobs() }, 1L, 1L)
+        }
+    }
+
+    private fun drainRepairJobs() {
+        val matcher = legacyMatcher
+        val itemConverter = converter
+        if (matcher == null || itemConverter == null) {
+            repairJobs.clear()
+        } else {
+            val deadline = System.nanoTime() + REPAIR_BUDGET_NANOS
+            val jobs = repairJobs.values.iterator()
+            while (jobs.hasNext() && System.nanoTime() < deadline) {
+                val job = jobs.next()
+                val player = job.player
+                if (!player.isOnline) {
+                    jobs.remove()
+                    continue
+                }
+                while (job.pass < 2 && System.nanoTime() < deadline) {
+                    val inventory = if (job.pass == 0) player.inventory else player.enderChest
+                    if (job.slot >= inventory.size) {
+                        job.pass++
+                        job.slot = 0
+                        continue
+                    }
+                    if (repairSlot(inventory, job.slot, job.pass == 1, matcher, itemConverter, false, true, null)) {
+                        job.repaired++
+                    }
+                    job.slot++
+                }
+                if (job.pass >= 2) {
+                    jobs.remove()
+                    if (job.repaired > 0) {
+                        send(player, "§aインベントリのMMアイテムを ${job.repaired}個 自動修復しました §7（確認は /mmidfix check）")
+                    }
+                }
+            }
+        }
+        if (repairJobs.isEmpty()) {
+            repairTask?.cancel()
+            repairTask = null
         }
     }
 
@@ -666,6 +759,7 @@ class MythicItemFixer : JavaPlugin() {
         if (result.model != null) fixes.add("Model復元")
         if (result.skinRestored) fixes.add("スキン復元")
         if (result.attributesRestored > 0) fixes.add("属性${result.attributesRestored}件復元")
+        if (result.enchantsRestored > 0) fixes.add("エンチャント${result.enchantsRestored}件復元")
         if (result.nameRestored) fixes.add("名前復元")
         if (result.restacked) {
             val parts = StackNormalizer.differingComponents(result.fixed, result.item).map(StackNormalizer::label)
@@ -697,7 +791,7 @@ class MythicItemFixer : JavaPlugin() {
         if (id == null) return RepairOutcome.NotMythic
         ItemConverter.vanillaOf(item, id, exclusions)?.let { return RepairOutcome.Reverted(id, it) }
         if (exclusions.isExcluded(id)) return RepairOutcome.Excluded(id)
-        val current = itemConverter.bridge.currentItem(id) ?: return RepairOutcome.MissingCurrent(id)
+        val current = itemConverter.normalizer.sample(id) ?: return RepairOutcome.MissingCurrent(id)
         val legacyName = matcher.legacyNameFor(id)
         var model: Int? = null
         if (!meta.hasCustomModelData()) {
@@ -716,6 +810,14 @@ class MythicItemFixer : JavaPlugin() {
         val missingAttributes = missingAttributes(meta, current)
         val restoreAttributes = !missingAttributes.isEmpty
         val wantedName = nameToRestore(meta, current, legacyName)
+        // Unstackable items get their enchantments back only once, so a grindstone (which keeps the
+        // marker) cannot be used over and over for experience.
+        val oneTimeEnchants = current.maxStackSize <= 1
+        val missingEnchants = if (oneTimeEnchants && meta.persistentDataContainer.has(ENCHANTS_RESTORED)) {
+            emptyMap()
+        } else {
+            missingEnchantments(meta, itemConverter.normalizer.definitionEnchantments(id))
+        }
         val fixed = item.clone()
         val fixedMeta = fixed.itemMeta ?: return RepairOutcome.NotMythic
         var skinRestored = false
@@ -730,6 +832,12 @@ class MythicItemFixer : JavaPlugin() {
             )
         }
         if (restoreAttributes) restoreAttributes(fixedMeta, missingAttributes)
+        if (missingEnchants.isNotEmpty()) {
+            for ((enchantment, level) in missingEnchants) fixedMeta.addEnchant(enchantment, level, true)
+            if (oneTimeEnchants) {
+                fixedMeta.persistentDataContainer.set(ENCHANTS_RESTORED, PersistentDataType.BYTE, 1)
+            }
+        }
         if (wantedName != null) fixedMeta.displayName(wantedName)
         fixed.itemMeta = fixedMeta
         val analysis = itemConverter.normalizer.analyze(fixed, id, legacyName, matcher.legacyLoreFor(id))
@@ -743,6 +851,7 @@ class MythicItemFixer : JavaPlugin() {
                 model = model,
                 skinRestored = skinRestored,
                 attributesRestored = missingAttributes.size(),
+                enchantsRestored = missingEnchants.size,
                 nameRestored = wantedName != null,
                 restacked = stackable != null,
                 inferredWithoutSkin = inferredWithoutSkin,
@@ -771,6 +880,7 @@ class MythicItemFixer : JavaPlugin() {
         val model: Int?,
         val skinRestored: Boolean,
         val attributesRestored: Int,
+        val enchantsRestored: Int,
         val nameRestored: Boolean,
         val restacked: Boolean,
         val inferredWithoutSkin: Boolean,
@@ -782,7 +892,8 @@ class MythicItemFixer : JavaPlugin() {
         val stackReasons: List<String>,
     ) {
         val changed: Boolean
-            get() = needsId || model != null || skinRestored || attributesRestored > 0 || nameRestored || restacked
+            get() = needsId || model != null || skinRestored || attributesRestored > 0 || enchantsRestored > 0 ||
+                nameRestored || restacked
     }
 
     private fun reloadExclusions() {
@@ -792,6 +903,7 @@ class MythicItemFixer : JavaPlugin() {
             loaded = loaded.withVanillaDefinitions(vanillaDefinitions(itemConverter.bridge))
         }
         exclusions = loaded
+        clearCaches()
         logger.info("Excluded MMIDs: ${exclusions.summary()}")
     }
 
@@ -809,7 +921,14 @@ class MythicItemFixer : JavaPlugin() {
         return ids
     }
 
+    /** Forgets generated items and items found to need nothing, for after definitions or exclusions changed. */
+    private fun clearCaches() {
+        converter?.clearCaches()
+        repairSettled.clear()
+    }
+
     private fun reloadLegacyMatcher() {
+        repairSettled.clear()
         val itemConverter = converter ?: return
         var definitions = File(dataFolder, "legacy-mythic-items")
         if (!definitions.isDirectory) {
@@ -883,6 +1002,19 @@ class MythicItemFixer : JavaPlugin() {
         return null
     }
 
+    /**
+     * The current definition's enchantments the item does not have at all (levels the item has are kept)
+     * and that do not conflict with one it has. Empty when the definition rolls its enchantments.
+     */
+    private fun missingEnchantments(meta: ItemMeta, wanted: Map<Enchantment, Int>?): Map<Enchantment, Int> {
+        if (wanted.isNullOrEmpty()) return emptyMap()
+        val missing = LinkedHashMap<Enchantment, Int>()
+        for ((enchantment, level) in wanted) {
+            if (!meta.hasEnchant(enchantment) && !meta.hasConflictingEnchant(enchantment)) missing[enchantment] = level
+        }
+        return missing
+    }
+
     private fun restoreAttributes(meta: ItemMeta, modifiers: Multimap<Attribute, AttributeModifier>) {
         for ((attribute, modifier) in modifiers.entries()) {
             try {
@@ -930,6 +1062,12 @@ class MythicItemFixer : JavaPlugin() {
 
     private companion object {
         private const val PREFIX = "§6[MMID修復] §r"
+
+        /** Set on an unstackable item once its definition's enchantments were restored. */
+        private val ENCHANTS_RESTORED = org.bukkit.NamespacedKey("mythicitemfixer", "enchants_restored")
+
+        /** Main-thread time per tick spent on automatic inventory repairs. */
+        private const val REPAIR_BUDGET_NANOS = 2_000_000L
         private const val PERM_USE = "mythicitemfixer.use"
         private const val PERM_ADMIN = "mythicitemfixer.admin"
 

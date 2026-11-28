@@ -22,6 +22,9 @@ class ItemConverter(
     private val storageBoxRepair: ((ItemStack) -> ItemStack?)? = null,
 ) {
     val normalizer = StackNormalizer(bridge::currentItem)
+
+    /** Items [convert] already found unchanged; rescanning them is a hash lookup. */
+    private val settled = SettledItems()
     private var legacyMatcher: CurrentLegacyDefinitionMatcher? = null
     private var checked = 0L
     private var normalized = 0L
@@ -33,6 +36,13 @@ class ItemConverter(
     /** The 1.15.2 definitions, used to recognise MM names and lore that were changed since. */
     fun setLegacyMatcher(matcher: CurrentLegacyDefinitionMatcher?) {
         legacyMatcher = matcher
+        settled.clear()
+    }
+
+    /** Forgets generated items and settled items, for after definitions or exclusions changed. */
+    fun clearCaches() {
+        normalizer.clearCache()
+        settled.clear()
     }
 
     fun convert(item: ItemStack?): Int = convert(item, 0)
@@ -40,6 +50,7 @@ class ItemConverter(
     private fun convert(item: ItemStack?, depth: Int): Int {
         if (item == null || item.type.isAir || depth > 8) return 0
         checked++
+        if (settled.contains(item)) return 0
         var changes = 0
         try {
             // Read through the PDC view: item.itemMeta clones the whole meta on every call.
@@ -68,6 +79,7 @@ class ItemConverter(
             }
             changes += repairStorageBox(item)
             changes += convertNested(item, depth)
+            if (changes == 0) settled.add(item)
         } catch (exception: Exception) {
             errors++
             if (errors <= 10) errorLogger(exception)

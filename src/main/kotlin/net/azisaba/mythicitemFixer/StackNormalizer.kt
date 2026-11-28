@@ -11,6 +11,7 @@ import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
 import org.bukkit.Bukkit
 import org.bukkit.ChatColor
 import org.bukkit.NamespacedKey
+import org.bukkit.enchantments.Enchantment
 import org.bukkit.inventory.ItemStack
 import org.bukkit.persistence.PersistentDataType
 import java.util.LinkedHashSet
@@ -42,13 +43,44 @@ class StackNormalizer(private val currentItem: (String) -> ItemStack?) {
     private val templates = HashMap<String, Optional<ItemStack>>()
     private val templateProblems = HashMap<String, String>()
     private val templateKeys = java.util.IdentityHashMap<ItemStack, Optional<Set<String>>>()
+    private val samples = HashMap<String, Optional<ItemStack>>()
+    private val enchantments = HashMap<String, Optional<Map<Enchantment, Int>>>()
 
     /** Forgets the generated items, for after MythicMobs' definitions were reloaded. */
     fun clearCache() {
         templates.clear()
         templateProblems.clear()
         templateKeys.clear()
+        samples.clear()
+        enchantments.clear()
     }
+
+    /**
+     * One item generated from the current definition (cached; it may be a random roll), or null when
+     * MythicMobs has no such ID. Generating an item for every repaired stack was the main cost of a scan.
+     * The returned item must not be modified.
+     */
+    fun sample(id: String): ItemStack? =
+        samples.getOrPut(normalizeId(id)) {
+            Optional.ofNullable(currentItem(id)?.takeUnless { it.type.isAir }?.clone()?.apply { amount = 1 })
+        }.orElse(null)
+
+    /**
+     * The enchantments every item of the current definition gets (empty when none), or null when the
+     * definition is missing or rolls its enchantments randomly.
+     */
+    fun definitionEnchantments(id: String): Map<Enchantment, Int>? =
+        enchantments.getOrPut(normalizeId(id)) {
+            val first = sample(id)
+            val second = currentItem(id)
+            Optional.ofNullable(
+                if (first == null || second == null || first.enchantments != second.enchantments) {
+                    null
+                } else {
+                    HashMap(first.enchantments)
+                },
+            )
+        }.orElse(null)
 
     /**
      * What [analyze] found: [result] is the rebuilt item (null when nothing changes or it cannot be
